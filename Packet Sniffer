@@ -1,0 +1,147 @@
+import argparse
+import datetime as dt
+from collections import Counter, defaultdict
+
+try:
+    from scapy.all import sniff, wrpcap, Ether, IP, IPv6, TCP, UDP, ICMP, Raw
+except Exception as e:
+    raise SystemExit(
+        "Scapy is required for this program.\n"
+        "Install with: pip install scapy\n"
+        f"Details: {e}"
+    )
+
+def mask_ip(ip: str, anonymize: bool) -> str:
+    if not anonymize:
+        return ip
+
+    if ":" in ip:  # IPv6
+        parts = ip.split(":")
+        if parts:
+            parts[-1] = "0000"
+        return ":".join(parts)
+    else:          # IPv4
+        parts = ip.split(".")
+        if len(parts) == 4:
+            parts[-1] = "0"
+        return ".".join(parts)
+
+def proto_name(pkt) -> str:
+    if pkt.haslayer(TCP): return "TCP"
+    if pkt.haslayer(UDP): return "UDP"
+    if pkt.haslayer(ICMP): return "ICMP"
+    if pkt.haslayer(IP) or pkt.haslayer(IPv6): return "IP"
+    if pkt.haslayer(Ether): return "ETH"
+    return "OTHER"
+
+def ports_repr(pkt) -> str:
+    if pkt.haslayer(TCP):
+        return f"{pkt[TCP].sport}->{pkt[TCP].dport}"
+    if pkt.haslayer(UDP):
+        return f"{pkt[UDP].sport}->{pkt[UDP].dport}"
+    return "-"
+
+def get_ips(pkt):
+    src = dst = "-"
+    if pkt.haslayer(IP):
+        src, dst = pkt[IP].src, pkt[IP].dst
+    elif pkt.haslayer(IPv6):
+        src, dst = pkt[IPv6].src, pkt[IPv6].dst
+    return src, dst
+
+def payload_preview(pkt, max_bytes: int) -> str:
+    if Raw in pkt:
+        raw = bytes(pkt[Raw].load)[:max_bytes]
+        # ASCII-safe preview with dots for non-printables
+        return "".join(chr(b) if 32 <= b <= 126 else "." for b in raw)
+    return ""
+
+def ts() -> str:
+    return dt.datetime.now().strftime("%H:%M:%S")
+
+def main():
+    p = argparse.ArgumentParser(
+        description="Educational Packet Sniffer (Scapy) — use ethically and with authorization."
+    )
+    p.add_argument("-i", "--interface", help="Interface to sniff (e.g., eth0, wlan0). If omitted, Scapy will choose.")
+    p.add_argument("-c", "--count", type=int, default=0, help="Number of packets to capture (0 = unlimited).")
+    p.add_argument("-f", "--filter", default=None, help='BPF filter, e.g. "tcp", "port 53", "host 1.1.1.1".')
+    p.add_argument("--show-payload", action="store_true", help="Show a truncated payload preview.")
+    p.add_argument("--max-bytes", type=int, default=48, help="Max payload bytes to display (default: 48).")
+    p.add_argument("--anonymize", action="store_true", help="Anonymize IP addresses in output.")
+    p.add_argument("--pcap", help="Write captured packets to this PCAP file.")
+    args = p.parse_args()
+
+    print("=== Educational Packet Sniffer ===")
+    print("Use with permission only. Ctrl+C to stop.")
+    print(f"Interface: {args.interface or '(auto)'} | Filter: {args.filter or '(none)'}")
+    print("-" * 100)
+    print(f"{'TIME':<9} {'SRC':<22} {'DST':<22} {'PROTO':<6} {'PORTS':<13} {'LEN':<5} {'PAYLOAD (preview)':<0}")
+    print("-" * 100)
+
+    proto_counter = Counter()
+    talkers = Counter()
+    sizes = defaultdict(int)
+    captured = []
+
+    def handle(pkt):
+        pn = proto_name(pkt)
+        proto_counter[pn] += 1
+
+        length = len(pkt)
+        sizes[pn] += length
+
+        s, d = get_ips(pkt)
+        s_print = mask_ip(s, args.anonymize)
+        d_print = mask_ip(d, args.anonymize)
+
+        talkers[s_print] += 1
+        talkers[d_print] += 1
+
+        pr = ports_repr(pkt)
+        preview = payload_preview(pkt, args.max_bytes) if args.show_payload else ""
+        print(f"{ts():<9} {s_print:<22} {d_print:<22} {pn:<6} {pr:<13} {length:<5} {preview}")
+
+        if args.pcap:
+            captured.append(pkt)
+
+    try:
+        sniff(
+            iface=args.interface,
+            prn=handle,
+            filter=args.filter,
+            count=args.count if args.count > 0 else 0,
+            store=False  # we store selectively in `captured`
+        )
+    except PermissionError:
+        raise SystemExit("Permission denied. Try running with sudo/administrator privileges.")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        print("\n" + "-" * 100)
+        print("Capture finished. Summary:")
+        total = sum(proto_counter.values())
+        print(f" Total packets: {total}")
+        if total:
+            for p, c in proto_counter.most_common():
+                avg = (sizes[p] / c) if c else 0
+                print(f"  - {p}: {c} packets, {sizes[p]} bytes total, ~{avg:.1f} B/packet")
+            # Top talkers
+            top = talkers.most_common(5)
+            if top:
+                print(" Top talkers (endpoints):")
+                for addr, cnt in top:
+                    print(f"  - {addr}: {cnt} appearances")
+
+        if args.pcap and captured:
+            try:
+                wrpcap(args.pcap, captured)
+                print(f" Saved {len(captured)} packets to: {args.pcap}")
+            except Exception as e:
+                print(f" Failed to write PCAP: {e}")
+
+        print("\nReminder: Keep captures private and delete when no longer needed.")
+        print("Tip: Use filters to limit scope, e.g. --filter 'tcp port 80'.")
+
+if __name__ == "__main__":
+    main()
